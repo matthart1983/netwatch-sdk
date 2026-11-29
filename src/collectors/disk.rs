@@ -113,8 +113,14 @@ pub fn parse_macos_mount(text: &str) -> Vec<MountEntry> {
     out
 }
 
-/// Sum read/write byte totals from `/proc/diskstats`, skipping pseudo-devices
-/// (`loop*`, `ram*`, `dm-*`) and partitions: a whole-disk row (`sda`) already
+/// Name prefixes of `/proc/diskstats` rows that aren't disks of their own.
+/// `loop`, `ram` and `zram` are backed by files or memory. Device mapper
+/// (`dm-`), software RAID (`md`), `bcache`, `drbd` and ZFS volumes (`zd`) sit
+/// on top of other devices, so counting them as well counts that I/O twice.
+const SKIPPED_PREFIXES: [&str; 8] = ["loop", "ram", "zram", "dm-", "md", "bcache", "drbd", "zd"];
+
+/// Sum read/write byte totals from `/proc/diskstats`, skipping the rows named
+/// by [`SKIPPED_PREFIXES`] and partitions: a whole-disk row (`sda`) already
 /// counts the I/O of its partitions (`sda1`), so adding both counts it twice.
 ///
 /// Each row of `/proc/diskstats` has at least 14 whitespace-separated columns;
@@ -136,7 +142,10 @@ pub fn parse_proc_diskstats(text: &str) -> Option<DiskIo> {
 
     for parts in &rows {
         let name = parts[2];
-        if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("dm-") {
+        if SKIPPED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             continue;
         }
         if names.iter().any(|disk| is_partition_of(name, disk)) {
@@ -410,6 +419,40 @@ map auto_home on /home (autofs, automounted, nobrowse)
         assert_eq!(io.read_bytes, 3100u64 * 512);
         // sectors_written = 4000 + 500 + 50
         assert_eq!(io.write_bytes, 4550u64 * 512);
+    }
+
+    #[test]
+    fn diskstats_skips_stacked_and_memory_backed_devices() {
+        // md_data2 is a second array, not a partition of md_data; both are
+        // skipped, as is everything else here except sda and mmcblk0
+        let sample = "\
+   8       0 sda 1000 0 2000 100 500 0 4000 200 0 100 100 0 0
+ 179       0 mmcblk0 10 0 100 5 10 0 50 5 0 5 5 0 0
+   9       0 md0 1000 0 2000 100 500 0 4000 200 0 100 100 0 0
+   9     127 md_data 10 0 100 5 10 0 50 5 0 5 5 0 0
+   9     126 md_data2 10 0 100 5 10 0 50 5 0 5 5 0 0
+ 251       0 zram0 10 0 100 5 10 0 50 5 0 5 5 0 0
+ 252       0 bcache0 10 0 100 5 10 0 50 5 0 5 5 0 0
+ 147       0 drbd0 10 0 100 5 10 0 50 5 0 5 5 0 0
+ 230       0 zd0 10 0 100 5 10 0 50 5 0 5 5 0 0
+ 253       0 dm-0 10 0 100 5 10 0 50 5 0 5 5 0 0
+";
+        let io = parse_proc_diskstats(sample).unwrap();
+        assert_eq!(io.read_bytes, 2100u64 * 512);
+        assert_eq!(io.write_bytes, 4050u64 * 512);
+    }
+
+    #[test]
+    fn diskstats_skips_partitions_numbered_past_nine() {
+        let sample = "\
+   8       0 sda 1000 0 2000 100 500 0 4000 200 0 100 100 0 0
+   8      12 sda12 800 0 1500 80 400 0 3000 150 0 80 80 0 0
+ 259       0 nvme0n1 200 0 1000 50 100 0 500 25 0 50 50 0 0
+ 259      11 nvme0n1p11 150 0 900 40 90 0 450 20 0 40 40 0 0
+";
+        let io = parse_proc_diskstats(sample).unwrap();
+        assert_eq!(io.read_bytes, 3000u64 * 512);
+        assert_eq!(io.write_bytes, 4500u64 * 512);
     }
 
     #[test]
