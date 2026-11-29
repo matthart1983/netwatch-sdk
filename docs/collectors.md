@@ -214,7 +214,7 @@ pub fn collect_disk_io()    -> Option<DiskIo>;
   - **Linux:** parses `/proc/mounts`, filters to real `/dev/*` devices (skips `tmpfs`, `proc`, `sysfs`, etc.), then `libc::statvfs()` for each.
   - **macOS:** runs `mount`, filters `/dev/*` (excluding APFS firmlinks under `/Volumes`, `/System/Volumes`, `/private`), then `libc::statvfs()`.
 - **`collect_disk_io`:**
-  - **Linux:** sums sectors read/written from `/proc/diskstats` (× 512 bytes) excluding `loop`, `ram`, `dm-*`.
+  - **Linux:** sums sectors read/written from `/proc/diskstats` (× 512 bytes) for whole disks only. Partitions are skipped, as their disk's row already includes them. So are `loop*`, `ram*` and `zram*` (backed by files or memory) and `dm-*`, `md*`, `bcache*`, `drbd*` and `zd*` (stacked on other devices).
   - **macOS:** returns `None`. (Full IOKit integration is a future enhancement.)
 
 ---
