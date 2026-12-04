@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -33,7 +33,7 @@ pub struct ProcessBandwidth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     /// Executable path (macOS `ps comm`, Linux `/proc/<pid>/exe`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmd: Option<String>,
@@ -166,7 +166,11 @@ impl ProcessBandwidthTracker {
     /// Sample current connections and return the top `max` processes by measured
     /// rx+tx rate. The first call after construction yields rates of 0 (no prior
     /// sample to diff against), exactly like the interface tracker.
-    pub fn sample(&mut self, connections: &[ConnectionDetail], max: usize) -> Vec<ProcessBandwidth> {
+    pub fn sample(
+        &mut self,
+        connections: &[ConnectionDetail],
+        max: usize,
+    ) -> Vec<ProcessBandwidth> {
         let now = Instant::now();
         let elapsed = self
             .prev_time
@@ -333,7 +337,9 @@ mod tests {
             ],
             10,
         );
-        assert!(out.iter().any(|p| p.process_name == "a" && p.rx_bytes == 5_000));
+        assert!(out
+            .iter()
+            .any(|p| p.process_name == "a" && p.rx_bytes == 5_000));
         assert!(!out.iter().any(|p| p.process_name == "b"));
         // c is counted as a connection but contributes no measured bytes/rate.
         let c = out.iter().find(|p| p.process_name == "c").unwrap();
