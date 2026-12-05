@@ -7,7 +7,7 @@
 //! `/proc/<pid>/exe` on Linux), never argv — command-line arguments can carry
 //! secrets and these fields leave the host when streamed to a backend.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -23,7 +23,7 @@ pub struct ProcMeta {
     pub mem_virt_bytes: Option<u64>,
     /// Single-char scheduler state (R / S / I / Z / T…).
     pub state: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     /// Executable path; see module docs for the privacy contract.
     pub cmd: Option<String>,
 }
@@ -44,7 +44,7 @@ pub fn sample() -> Option<HashMap<u32, ProcMeta>> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut map: HashMap<u32, ProcMeta> = HashMap::new();
     for line in text.lines() {
         if let Some((pid, meta)) = parse_ps_line(line, now) {
@@ -82,7 +82,7 @@ pub fn apply(processes: &mut [ProcessBandwidth], meta: &HashMap<u32, ProcMeta>) 
 /// The first 8 fields are whitespace-free; `comm` is the remainder and may
 /// contain spaces (macOS reports full bundle paths like
 /// `…/Code Helper (Plugin)`). `now` anchors the etime → start-time math.
-pub fn parse_ps_line(line: &str, now: DateTime<Utc>) -> Option<(u32, ProcMeta)> {
+pub fn parse_ps_line(line: &str, now: Timestamp) -> Option<(u32, ProcMeta)> {
     let mut rest = line.trim_start();
     let mut fields = [""; 8];
     for f in fields.iter_mut() {
@@ -102,7 +102,7 @@ pub fn parse_ps_line(line: &str, now: DateTime<Utc>) -> Option<(u32, ProcMeta)> 
     // Linux appends modifier chars ("Ssl"); keep the primary state only.
     let state = fields[6].chars().next().map(|c| c.to_string());
     // `now - Duration::seconds(secs)` panics when the result falls outside
-    // chrono's representable range, and it took the whole agent down in the
+    // the representable range, and it took the whole agent down in the
     // field: right after boot, NTP stepping the clock backwards makes `ps`
     // report an enormous etime, which then underflows the subtraction. A
     // process whose start time we cannot place is worth a `None`, never a
@@ -110,8 +110,8 @@ pub fn parse_ps_line(line: &str, now: DateTime<Utc>) -> Option<(u32, ProcMeta)> 
     // checked, and an unrepresentable value simply drops the field.
     let started_at = parse_etime_secs(fields[7])
         .and_then(|secs| i64::try_from(secs).ok())
-        .and_then(chrono::TimeDelta::try_seconds)
-        .and_then(|elapsed| now.checked_sub_signed(elapsed));
+        .map(jiff::SignedDuration::from_secs)
+        .and_then(|elapsed| now.checked_sub(elapsed).ok());
     let cmd = exe_path(pid, comm);
 
     Some((
@@ -190,10 +190,7 @@ mod tests {
         // `days * 86400` overflows u64 here; unchecked it panics in debug and
         // wraps to a small plausible-looking number in release.
         assert_eq!(parse_etime_secs("99999999999999999999-00:00:00"), None);
-        assert_eq!(
-            parse_etime_secs(&format!("{}-00:00:00", u64::MAX)),
-            None
-        );
+        assert_eq!(parse_etime_secs(&format!("{}-00:00:00", u64::MAX)), None);
     }
 
     #[test]
@@ -201,7 +198,7 @@ mod tests {
         // The field crash: after boot, NTP steps the clock and `ps` reports an
         // etime far larger than the age of the universe. Subtracting it used to
         // panic with "`DateTime - TimeDelta` overflowed" and kill the agent.
-        let now = Utc::now();
+        let now = Timestamp::now();
         let line = format!(
             "  1234   1 root   0.0 100 200 S {}-00:00:00 /usr/bin/thing",
             u32::MAX
@@ -216,16 +213,16 @@ mod tests {
 
     #[test]
     fn a_sane_start_time_is_still_computed() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let line = "  1234   1 root   0.0 100 200 S 01:00:00 /usr/bin/thing";
         let (_, meta) = parse_ps_line(line, now).expect("row parses");
         let started = meta.started_at.expect("start time present");
-        assert_eq!((now - started).num_seconds(), 3600);
+        assert_eq!((now - started).as_secs(), 3600);
     }
 
     #[test]
     fn ps_line_parses_with_spaces_in_comm() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let line = "  29259   650 matt   3.5 184832 411234016 S 02-01:02:03 /Applications/Code.app/Contents/Code Helper (Plugin)";
         let (pid, meta) = parse_ps_line(line, now).expect("line should parse");
         assert_eq!(pid, 29259);
@@ -235,10 +232,7 @@ mod tests {
         assert_eq!(meta.mem_rss_bytes, Some(184832 * 1024));
         assert_eq!(meta.state.as_deref(), Some("S"));
         let expected_secs = 2 * 86400 + 3600 + 2 * 60 + 3;
-        assert_eq!(
-            (now - meta.started_at.unwrap()).num_seconds(),
-            expected_secs
-        );
+        assert_eq!((now - meta.started_at.unwrap()).as_secs(), expected_secs);
         #[cfg(not(target_os = "linux"))]
         assert_eq!(
             meta.cmd.as_deref(),
@@ -248,7 +242,7 @@ mod tests {
 
     #[test]
     fn ps_line_keeps_primary_state_char_only() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let line = "1234 1 postgres 12.0 524288 1048576 Ssl 10:00 postgres";
         let (_, meta) = parse_ps_line(line, now).expect("line should parse");
         assert_eq!(meta.state.as_deref(), Some("S"));
@@ -256,7 +250,7 @@ mod tests {
 
     #[test]
     fn malformed_ps_lines_are_skipped() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         assert!(parse_ps_line("", now).is_none());
         assert!(parse_ps_line("garbage", now).is_none());
         assert!(parse_ps_line("notanumber 1 u 0.0 1 1 S 0:01 x", now).is_none());
@@ -279,7 +273,7 @@ mod tests {
                 mem_rss_bytes: Some(1024),
                 mem_virt_bytes: Some(2048),
                 state: Some("S".into()),
-                started_at: Some(Utc::now()),
+                started_at: Some(Timestamp::now()),
                 cmd: Some("/usr/sbin/nginx".into()),
             },
         );

@@ -18,7 +18,7 @@
 //! The on-the-wire types live in `crate::wire` (see that module for the
 //! contract that the BPF-side copy in `crates/ebpf-programs` mirrors).
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// One event from the eBPF source. Marked `non_exhaustive`: new variants
@@ -73,8 +73,8 @@ pub struct ConnectEvent {
     /// Destination port in host order.
     pub dport: u16,
     /// Capture timestamp (kernel boot-time clock, converted to wall-clock
-    /// `DateTime<Utc>` by the userspace reader using the boot time).
-    pub timestamp: DateTime<Utc>,
+    /// `Timestamp` by the userspace reader using the boot time).
+    pub timestamp: Timestamp,
 }
 
 // Decoders are called from the ring-buffer reader, which only exists on
@@ -90,7 +90,7 @@ impl ConnectEvent {
     /// timestamp.
     pub(crate) fn decode_v4(
         raw: &crate::wire::ConnectV4Event,
-        boot_time: DateTime<Utc>,
+        boot_time: Timestamp,
         protocol: Protocol,
     ) -> Self {
         // Address and port fields are stored in memory in network byte
@@ -103,7 +103,7 @@ impl ConnectEvent {
         let sport = u16::from_be_bytes(raw.sport.to_ne_bytes());
         let dport = u16::from_be_bytes(raw.dport.to_ne_bytes());
 
-        let timestamp = boot_time + chrono::Duration::nanoseconds(raw.timestamp_ns as i64);
+        let timestamp = since_boot(boot_time, raw.timestamp_ns);
 
         Self {
             protocol,
@@ -126,7 +126,7 @@ impl ConnectEvent {
     /// see the same address family that `/proc`/lsof report.
     pub(crate) fn decode_v6(
         raw: &crate::wire::ConnectV6Event,
-        boot_time: DateTime<Utc>,
+        boot_time: Timestamp,
         protocol: Protocol,
     ) -> Self {
         let saddr = Ipv6Addr::from(raw.saddr).to_canonical();
@@ -134,7 +134,7 @@ impl ConnectEvent {
         let sport = u16::from_be_bytes(raw.sport.to_ne_bytes());
         let dport = u16::from_be_bytes(raw.dport.to_ne_bytes());
 
-        let timestamp = boot_time + chrono::Duration::nanoseconds(raw.timestamp_ns as i64);
+        let timestamp = since_boot(boot_time, raw.timestamp_ns);
 
         Self {
             protocol,
@@ -150,6 +150,16 @@ impl ConnectEvent {
     }
 }
 
+/// `boot_time` plus a kernel `bpf_ktime_get_ns()` reading. A reading too
+/// large to place gives `boot_time` rather than a panic.
+#[allow(dead_code)]
+fn since_boot(boot_time: Timestamp, ns: u64) -> Timestamp {
+    i64::try_from(ns)
+        .ok()
+        .and_then(|ns| boot_time.checked_add(SignedDuration::from_nanos(ns)).ok())
+        .unwrap_or(boot_time)
+}
+
 /// Trim a NUL-padded `task_struct->comm` into a `String`.
 #[allow(dead_code)]
 fn decode_comm(comm: &[u8]) -> String {
@@ -157,7 +167,7 @@ fn decode_comm(comm: &[u8]) -> String {
     String::from_utf8_lossy(&comm[..end]).into_owned()
 }
 
-/// Read kernel boot time as a wall-clock `DateTime<Utc>` so we can convert
+/// Read kernel boot time as a wall-clock `Timestamp` so we can convert
 /// `bpf_ktime_get_ns()` (boot-time monotonic) into wall-clock timestamps.
 ///
 /// On Linux this would normally read `/proc/uptime` and subtract from now.
@@ -165,23 +175,20 @@ fn decode_comm(comm: &[u8]) -> String {
 /// every event by a small amount but keeps the API working on macOS where
 /// the BPF source itself is unavailable.
 #[allow(dead_code)]
-pub(crate) fn estimate_boot_time() -> DateTime<Utc> {
+pub(crate) fn estimate_boot_time() -> Timestamp {
     #[cfg(target_os = "linux")]
     {
         if let Ok(uptime_str) = std::fs::read_to_string("/proc/uptime") {
             if let Some(secs_str) = uptime_str.split_whitespace().next() {
                 if let Ok(secs) = secs_str.parse::<f64>() {
-                    let now = Utc::now();
-                    let boot_secs = secs as i64;
-                    let boot_nanos = ((secs.fract()) * 1e9) as i64;
-                    return now
-                        - chrono::Duration::seconds(boot_secs)
-                        - chrono::Duration::nanoseconds(boot_nanos);
+                    let now = Timestamp::now();
+                    let uptime = SignedDuration::try_from_secs_f64(secs).unwrap_or_default();
+                    return now.checked_sub(uptime).unwrap_or(now);
                 }
             }
         }
     }
-    Utc.timestamp_opt(0, 0).single().unwrap_or_else(Utc::now)
+    Timestamp::UNIX_EPOCH
 }
 
 #[cfg(test)]
@@ -209,7 +216,7 @@ mod tests {
             comm,
             timestamp_ns: 1_000_000_000,
         };
-        let boot = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let boot = Timestamp::from_second(1_700_000_000).unwrap();
         let ev = ConnectEvent::decode_v4(&raw, boot, Protocol::Tcp);
 
         assert_eq!(ev.protocol, Protocol::Tcp);
@@ -220,13 +227,13 @@ mod tests {
         assert_eq!(ev.daddr, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(ev.dport, 443);
         // boot + 1s
-        assert_eq!(ev.timestamp.timestamp(), 1_700_000_001);
+        assert_eq!(ev.timestamp.as_second(), 1_700_000_001);
     }
 
     #[test]
     fn decode_handles_short_comm_without_panicking() {
         let raw = ConnectV4Event::empty();
-        let ev = ConnectEvent::decode_v4(&raw, Utc::now(), Protocol::Tcp);
+        let ev = ConnectEvent::decode_v4(&raw, Timestamp::now(), Protocol::Tcp);
         assert_eq!(ev.comm, "");
     }
 
@@ -234,9 +241,9 @@ mod tests {
     fn decode_tags_udp_protocol_from_the_datagram_connect_kinds() {
         // The UDP datagram-connect kprobes reuse the ConnectV{4,6}Event
         // layout; only the protocol passed by the dispatcher differs.
-        let v4 = ConnectEvent::decode_v4(&ConnectV4Event::empty(), Utc::now(), Protocol::Udp);
+        let v4 = ConnectEvent::decode_v4(&ConnectV4Event::empty(), Timestamp::now(), Protocol::Udp);
         assert_eq!(v4.protocol, Protocol::Udp);
-        let v6 = ConnectEvent::decode_v6(&ConnectV6Event::empty(), Utc::now(), Protocol::Udp);
+        let v6 = ConnectEvent::decode_v6(&ConnectV6Event::empty(), Timestamp::now(), Protocol::Udp);
         assert_eq!(v6.protocol, Protocol::Udp);
     }
 
@@ -255,19 +262,16 @@ mod tests {
         raw.dport = u16::from_ne_bytes([0x01, 0xBB]); // 443, network order
         raw.timestamp_ns = 2_000_000_000;
 
-        let boot = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+        let boot = Timestamp::from_second(1_700_000_000).unwrap();
         let ev = ConnectEvent::decode_v6(&raw, boot, Protocol::Tcp);
 
         assert_eq!(ev.pid, 43);
         assert_eq!(ev.comm, "curl");
-        assert_eq!(
-            ev.daddr,
-            "2606:4700::6810:85e5".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(ev.daddr, "2606:4700::6810:85e5".parse::<IpAddr>().unwrap());
         assert_eq!(ev.dport, 443);
         // The unbound source decodes as unspecified `::`.
         assert!(ev.saddr.is_unspecified());
-        assert_eq!(ev.timestamp.timestamp(), 1_700_000_002);
+        assert_eq!(ev.timestamp.as_second(), 1_700_000_002);
     }
 
     #[test]
@@ -278,7 +282,7 @@ mod tests {
         raw.daddr = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 93, 184, 216, 34];
         raw.dport = u16::from_ne_bytes([0x00, 0x50]); // 80
 
-        let ev = ConnectEvent::decode_v6(&raw, Utc.timestamp_opt(0, 0).unwrap(), Protocol::Tcp);
+        let ev = ConnectEvent::decode_v6(&raw, Timestamp::UNIX_EPOCH, Protocol::Tcp);
 
         assert_eq!(ev.daddr, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
         assert_eq!(ev.dport, 80);

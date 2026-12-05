@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ pub struct HostInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub interfaces: Vec<InterfaceMetric>,
     pub health: Option<HealthMetric>,
     pub connection_count: Option<u32>,
@@ -112,4 +112,28 @@ pub struct SnapshotResult {
     pub index: usize,
     pub status: u16,
     pub message: String,
+}
+
+#[cfg(test)]
+mod timestamp_wire_tests {
+    use jiff::Timestamp;
+
+    /// Timestamps moved from chrono to jiff in 0.5.0. Both write RFC 3339 in
+    /// UTC with a `Z`, and serde goes through the same text as `Display` and
+    /// `FromStr`, so what an older agent wrote must still parse and what this
+    /// one writes must still be RFC 3339.
+    #[test]
+    fn timestamps_stay_rfc_3339_utc_and_read_what_chrono_wrote() {
+        let t = Timestamp::from_second(1_700_000_000).unwrap();
+        assert_eq!(t.to_string(), "2023-11-14T22:13:20Z");
+        for written_by_chrono in [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20.000000000Z",
+            "2023-11-14T22:13:20+00:00",
+        ] {
+            assert_eq!(written_by_chrono.parse::<Timestamp>().unwrap(), t);
+        }
+        let nanos: Timestamp = "2023-11-14T22:13:20.123456789Z".parse().unwrap();
+        assert_eq!(nanos.to_string(), "2023-11-14T22:13:20.123456789Z");
+    }
 }

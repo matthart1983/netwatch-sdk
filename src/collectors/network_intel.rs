@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -59,7 +59,7 @@ pub struct Alert {
     pub category: AlertCategory,
     pub message: String,
     pub detail: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -544,7 +544,7 @@ impl NetworkIntelCollector {
             category,
             message,
             detail,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         };
         self.active_alerts.push(TrackedAlert {
             alert: alert.clone(),
